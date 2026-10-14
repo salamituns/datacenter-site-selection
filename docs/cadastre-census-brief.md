@@ -651,3 +651,57 @@ showed apart by hand — a login wall ("Token Required", which ArcGIS
 returns as HTTP 200), a refused connection, a TLS failure, a name that
 no longer resolves. The census does not yet record which; distinguishing
 them would say which are worth asking again and which never will be.
+
+## Who publishes the flagged layers, and why the rest do not answer (release36, 2026-09-30)
+
+### Publishers, checked
+
+Five covering layers had been flagged as not confirmed to be the county's
+own. Checked against the owning ArcGIS organisations and the vendors'
+and counties' own pages; the verdict is written into each row's notes.
+
+| Region | Verdict |
+|---|---|
+| PA-BRADFORD | **county's own** — the best layer is now `bcmaps.bradfordco.org`, the county's server, found by the directory crawl after the private copy was flagged |
+| IL-MARSHALL | **county's contracted mapper** — org `4YineAQdtmx0tv46` is The Sidwell Company, which lists GIS parcel mapping *and* website hosting for Marshall County, IL |
+| IL-BUREAU | very likely the contractor — the county's public "Bureau County" map app lives in the same Sidwell org; not confirmed by the county |
+| IL-HENRY | probably the contractor — same Sidwell org, but Henry runs its own GIS department and its site links no viewer; unconfirmed |
+| KY-FRANKLIN | **weak** — an individual account (`cfallis2121`) in a private org; the service is described "January 2019 Parcels", its layer "Export_Output". It covers the county, but it is neither the county's own nor current |
+
+### Failure reasons
+
+`failure_reason` records why a candidate did not answer —
+`login_required`, `forbidden`, `not_found`, `server_error`, `http_error`,
+`timeout`, `tls`, `dns`, `unreachable`, `not_json`, `other` — classified
+from ArcGIS error bodies (which arrive as HTTP 200), HTTP status, and the
+requests exception, most specific first (`SSLError` and `ConnectTimeout`
+are both `ConnectionError`s). A row that verifies clears its reason.
+
+Re-verifying all 361 candidates to record them:
+
+| Reason | Rows | Hosts | Regions |
+|---|---|---|---|
+| login_required | 247 | 8 | 215 |
+| answered, no polygon layer | 39 | 9 | 32 |
+| not_found | 20 | 14 | 15 |
+| server_error | 18 | 13 | 15 |
+| timeout | 16 | 11 | 10 |
+| dns | 15 | 9 | 9 |
+| forbidden, http_error, tls | 7 | 7 | 7 |
+
+The login walls are nearly all one private account (`wharcgisdeveloper`)
+keeping per-county copies behind a sign-in, on regions already covered
+by something public. What matters is the **95 uncovered regions: only 13
+have any failing lead at all** — the other 82 never produced a candidate
+on any path. Of the 13:
+
+| Reason | Uncovered regions | Retry? |
+|---|---|---|
+| login_required | IL-CARROLL, IL-KANKAKEE, PA-BEAVER, PA-LUZERNE | no — not public |
+| not_found | IL-WOODFORD, KY-HARDIN, PA-ARMSTRONG, PA-LUZERNE | no — withdrawn |
+| tls | IL-FORD | no — not by disabling verification |
+| server_error | KY-SHELBY, PA-BEAVER, PA-CAMERON | yes |
+| timeout | IL-LEE, KY-BOYLE, KY-CLARK | yes |
+
+Six regions carry a failure that may clear on its own; a periodic
+`--reverify` finds them if it does. The census holds at 442 of 544.

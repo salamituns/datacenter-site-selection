@@ -129,6 +129,56 @@ SENTINEL_SERVICE_URL = "(none)"
 SENTINEL_LAYER_ID = -1
 
 
+# Why a request produced no answer. "Service did not answer" had been one
+# bucket for 317 URLs; the Illinois run showed it holding a login wall,
+# a refused connection, a TLS failure and a withdrawn service — some
+# worth asking again tomorrow, some never. Stable strings, queryable.
+FAILURE_REASONS = ("login_required", "not_found", "forbidden",
+                   "server_error", "timeout", "tls", "dns", "unreachable",
+                   "not_json", "http_error", "other")
+
+
+def classify_error_body(error: Dict[str, Any]) -> str:
+    """An ArcGIS {"error": {...}} body, which arrives as HTTP 200."""
+    code = error.get("code")
+    msg = (error.get("message") or "").lower()
+    if code in (498, 499) or "token" in msg:
+        return "login_required"
+    if code == 403 or "permission" in msg:
+        return "forbidden"
+    if code == 404 or "not found" in msg:
+        return "not_found"
+    return "server_error"
+
+
+def classify_status(status: int) -> str:
+    if status in (401, 498, 499):
+        return "login_required"
+    if status == 403:
+        return "forbidden"
+    if status == 404:
+        return "not_found"
+    return "server_error" if status >= 500 else "http_error"
+
+
+def classify_exception(exc: BaseException) -> str:
+    """requests' exception tree, most specific first: SSLError and
+    ConnectTimeout are both ConnectionErrors."""
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "tls"
+    if isinstance(exc, requests.exceptions.Timeout):
+        return "timeout"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        text = str(exc).lower()
+        if ("resolve" in text or "nodename nor servname" in text
+                or "name or service not known" in text):
+            return "dns"
+        return "unreachable"
+    if isinstance(exc, ValueError):
+        return "not_json"
+    return "other"
+
+
 class _ThrottledSession:
     """One session, one pause between every request, one retry."""
 
@@ -140,10 +190,13 @@ class _ThrottledSession:
         self._session = requests.Session()
         self._session.headers["User-Agent"] = self.UA
         self._last = 0.0
+        # why the most recent get_json returned None; None after a success
+        self.last_failure: Optional[str] = None
 
     def get_json(self, url: str, params: Optional[Dict[str, Any]] = None,
                  timeout: float = REQUEST_TIMEOUT,
                  ) -> Optional[Dict[str, Any]]:
+        self.last_failure = None
         for attempt in (1, 2):
             pause = REQUEST_PAUSE - (time.monotonic() - self._last)
             if pause > 0:
@@ -161,15 +214,20 @@ class _ThrottledSession:
                     if isinstance(body, dict) and set(body) == {"error"}:
                         logger.debug("service error on %s: %s", url,
                                      body["error"])
+                        self.last_failure = classify_error_body(
+                            body["error"] if isinstance(body["error"], dict)
+                            else {})
                         return None
                     return body
                 logger.debug("HTTP %s on %s (attempt %d)",
                              resp.status_code, url, attempt)
+                self.last_failure = classify_status(resp.status_code)
                 if resp.status_code < 500 and resp.status_code != 429:
                     return None  # a 403/404 will not get better; not an outage
             except (requests.RequestException, ValueError) as exc:
                 logger.debug("%s on %s (attempt %d): %s",
                              type(exc).__name__, url, attempt, exc)
+                self.last_failure = classify_exception(exc)
         return None
 
 
@@ -360,7 +418,8 @@ def _row(region_key: str, state: str, county: str, via: str,
          geometry_type: Optional[str] = None,
          record_count: Optional[int] = None,
          max_record_count: Optional[int] = None,
-         evidence: str = "candidate", notes: Optional[str] = None
+         evidence: str = "candidate", notes: Optional[str] = None,
+         failure_reason: Optional[str] = None,
          ) -> Dict[str, Any]:
     row: Dict[str, Any] = {
         "region_key": region_key,
@@ -386,6 +445,8 @@ def _row(region_key: str, state: str, county: str, via: str,
         row["record_count"] = record_count
     if max_record_count is not None:
         row["max_record_count"] = max_record_count
+    # always written, so a row that verifies clears yesterday's reason
+    row["failure_reason"] = failure_reason if evidence == "candidate" else None
     return row
 
 
@@ -431,7 +492,8 @@ def census_region(session: _ThrottledSession, region_key: str, county: str,
             rows.append(_row(region_key, state, county, "county_search",
                              item.get("title") or "", item.get("owner") or "",
                              item, service_url, -1,
-                             notes="service root did not answer"))
+                             notes="service root did not answer",
+                             failure_reason=getattr(session, "last_failure", None) or "other"))
             continue
         chosen, _ = _polygon_layers(session, service_url, svc)
         if not chosen:
@@ -450,7 +512,8 @@ def census_region(session: _ThrottledSession, region_key: str, county: str,
                                  item, service_url, layer["id"],
                                  geometry_type=detail.get("geometryType"),
                                  max_record_count=detail.get("maxRecordCount"),
-                                 notes="layer did not answer a bbox count"))
+                                 notes="layer did not answer a bbox count",
+                                 failure_reason=getattr(session, "last_failure", None) or "other"))
             else:
                 rows.append(_row(region_key, state, county, "county_search",
                                  item.get("title") or "",
@@ -477,7 +540,8 @@ def census_region(session: _ThrottledSession, region_key: str, county: str,
                              item.get("title") or "", item.get("owner") or "",
                              item, service_url, -1,
                              evidence="candidate",
-                             notes="statewide service root did not answer"))
+                             notes="statewide service root did not answer",
+                             failure_reason=getattr(session, "last_failure", None) or "other"))
             continue
         chosen, _ = _polygon_layers(session, service_url, svc)
         if not chosen:
@@ -497,6 +561,8 @@ def census_region(session: _ThrottledSession, region_key: str, county: str,
                                             or layer.get("geometryType")),
                              record_count=count,
                              max_record_count=detail.get("maxRecordCount"),
+                             failure_reason=(None if count is not None
+                                             else getattr(session, "last_failure", None) or "other"),
                              evidence=("verified" if count is not None
                                        else "candidate"),
                              notes=STATE_PROGRAM_SEARCHES.get(
@@ -919,7 +985,8 @@ def _verify_url(session: _ThrottledSession, region_key: str, state: str,
     svc = session.get_json(url, params={"f": "json"})
     if svc is None:
         return [_row(region_key, state, county, via, title, owner, item, url,
-                     -1, notes="service did not answer")]
+                     -1, notes="service did not answer",
+                     failure_reason=getattr(session, "last_failure", None) or "other")]
     chosen, _ = _polygon_layers(session, url, svc)
     if not chosen:
         return [_row(region_key, state, county, via, title, owner, item, url,
@@ -935,6 +1002,7 @@ def _verify_url(session: _ThrottledSession, region_key: str, state: str,
             record_count=count,
             max_record_count=detail.get("maxRecordCount"),
             evidence="verified" if count is not None else "candidate",
+            failure_reason=None if count is not None else (getattr(session, "last_failure", None) or "other"),
             notes=(note if count else
                    "layer did not answer a bbox count" if count is None else
                    "verified service, zero features intersect the region bbox")))

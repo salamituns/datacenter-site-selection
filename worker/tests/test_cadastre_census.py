@@ -459,3 +459,59 @@ def test_every_row_stamps_its_own_check_time():
     row = cadastre_census._row("OH-WOOD", "OH", "Wood", "state_program",
                                "t", "o", None, "https://x.gov/rest/services/P/MapServer", 0)
     assert "checked_at" in row and row["checked_at"].startswith("20")
+
+
+# ── why a service did not answer ──────────────────────────────────────────
+
+def test_error_bodies_are_classified():
+    c = cadastre_census.classify_error_body
+    # Carroll and Kankakee, IL: a login wall, delivered as HTTP 200
+    assert c({"code": 499, "message": "Token Required"}) == "login_required"
+    assert c({"code": 498, "message": "Invalid token"}) == "login_required"
+    # Woodford, IL / Lexington, KY: a service withdrawn from its server
+    assert c({"code": 500, "message":
+              "Service Woodford/WoodfordGIS_ParcelsWithAddresses/MapServer "
+              "not found "}) == "not_found"
+    assert c({"code": 403, "message": "You do not have permissions"}) == "forbidden"
+    assert c({"code": 500, "message": "Unable to complete operation."}) == "server_error"
+
+
+def test_exceptions_are_classified_most_specific_first():
+    import requests
+    c = cadastre_census.classify_exception
+    assert c(requests.exceptions.SSLError("cert")) == "tls"
+    # ConnectTimeout is a ConnectionError too; it must read as a timeout
+    assert c(requests.exceptions.ConnectTimeout("slow")) == "timeout"
+    assert c(requests.exceptions.ConnectionError(
+        "Failed to resolve 'gismaps.vdem.virginia.gov'")) == "dns"
+    assert c(requests.exceptions.ConnectionError(
+        "[Errno 51] Network is unreachable")) == "unreachable"
+    assert c(ValueError("not json")) == "not_json"
+
+
+def test_session_remembers_why_it_failed(monkeypatch):
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return {"error": {"code": 499, "message": "Token Required"}}
+    monkeypatch.setattr(cadastre_census, "REQUEST_PAUSE", 0)
+    s = cadastre_census._ThrottledSession()
+    monkeypatch.setattr(s._session, "get", lambda *a, **k: Resp())
+    assert s.get_json("https://x.gov/rest/services/P/MapServer") is None
+    assert s.last_failure == "login_required"
+
+
+def test_did_not_answer_rows_carry_the_reason_and_verified_rows_clear_it():
+    class Silent(_FakeSession):
+        last_failure = "tls"
+    rows = cadastre_census._verify_url(
+        Silent({}), "IL-FORD", "IL", "Ford", "catalog", "t", "h", None,
+        "https://ags.bhamaps.com/arcgisserver/rest/services/FordIL/MapServer/0",
+        (-88.5, 40.3, -87.9, 40.8))
+    assert rows[0]["evidence_class"] == "candidate"
+    assert rows[0]["failure_reason"] == "tls"
+    ok = cadastre_census._row("IL-FORD", "IL", "Ford", "catalog", "t", "h",
+                              None, "u", 0, record_count=5, evidence="verified",
+                              failure_reason="tls")
+    assert ok["failure_reason"] is None
